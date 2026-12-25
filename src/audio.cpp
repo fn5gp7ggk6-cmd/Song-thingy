@@ -1,0 +1,109 @@
+#include "audio.hpp"
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstdlib>
+#include <thread>
+#define DR_MP3_IMPLEMENTATION
+#include <dr_mp3.h>
+#define DR_WAV_IMPLEMENTATION
+#include <dr_wav.h>
+#include <stb_vorbis.c>
+#undef L
+#undef C
+#undef R
+
+static void fft(std::vector<std::complex<float>>& a) {
+    size_t n = a.size();
+    for (size_t i = 1, j = 0; i < n; i++) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        auto step = std::polar(1.f, -6.2831853f / len);
+        for (size_t i = 0; i < n; i += len) {
+            std::complex<float> w(1.f, 0.f);
+            for (size_t k = 0; k < len / 2; k++, w *= step) {
+                auto u = a[i + k], v = a[i + k + len / 2] * w;
+                a[i + k] = u + v;
+                a[i + k + len / 2] = u - v;
+            }
+        }
+    }
+}
+
+static void process(std::vector<uint8_t> const& file, Spectrogram& out) {
+    int16_t* pcm = nullptr;
+    int channels = 0, rate = 0;
+    size_t frames = 0;
+    bool ogg = file.size() > 4 && file[0] == 'O' && file[1] == 'g' && file[2] == 'g';
+    bool wav = file.size() > 12 && file[0] == 'R' && file[1] == 'I' && file[2] == 'F' && file[3] == 'F';
+    if (wav) {
+        unsigned int ch = 0, sr = 0;
+        drwav_uint64 n = 0;
+        pcm = drwav_open_memory_and_read_pcm_frames_s16(file.data(), file.size(), &ch, &sr, &n, nullptr);
+        channels = ch;
+        rate = sr;
+        frames = n;
+    } else if (ogg) {
+        int n = stb_vorbis_decode_memory(file.data(), (int)file.size(), &channels, &rate, &pcm);
+        if (n > 0) frames = n;
+    } else {
+        drmp3_config cfg{};
+        drmp3_uint64 n = 0;
+        pcm = drmp3_open_memory_and_read_pcm_frames_s16(file.data(), file.size(), &cfg, &n, nullptr);
+        channels = cfg.channels;
+        rate = cfg.sampleRate;
+        frames = n;
+    }
+    if (!pcm || !frames || rate <= 0 || channels <= 0) {
+        std::free(pcm);
+        return;
+    }
+
+    constexpr int N = 2048;
+    size_t cols = frames * COLS_PER_SEC / rate + 1;
+    out.data.assign(cols * BANDS, 0);
+    std::vector<std::complex<float>> buf(N);
+
+    // log-spaced bands, 40 Hz to 16 kHz
+    int edges[BANDS + 1];
+    for (int b = 0; b <= BANDS; b++) {
+        float hz = 40.f * std::pow(400.f, (float)b / BANDS);
+        edges[b] = std::clamp((int)(hz * N / rate), 1, N / 2 - 1);
+    }
+
+    for (size_t c = 0; c < cols; c++) {
+        long long start = (long long)(c * rate / COLS_PER_SEC) - N / 2;
+        for (int i = 0; i < N; i++) {
+            long long f = start + i;
+            float s = 0.f;
+            if (f >= 0 && f < (long long)frames) {
+                for (int ch = 0; ch < channels; ch++) s += pcm[f * channels + ch];
+                s /= 32768.f * channels;
+            }
+            float window = 0.5f - 0.5f * std::cos(6.2831853f * i / (N - 1));
+            buf[i] = s * window;
+        }
+        fft(buf);
+        for (int b = 0; b < BANDS; b++) {
+            float peak = 0.f;
+            for (int k = edges[b]; k <= std::max(edges[b], edges[b + 1] - 1); k++)
+                peak = std::max(peak, std::abs(buf[k]));
+            float db = 20.f * std::log10(peak / (N / 4.f) + 1e-9f);
+            out.data[c * BANDS + b] = (uint8_t)std::clamp((db + 70.f) / 70.f * 255.f, 0.f, 255.f);
+        }
+    }
+    std::free(pcm);
+}
+
+std::shared_ptr<Spectrogram> analyze(std::vector<uint8_t> file) {
+    auto result = std::make_shared<Spectrogram>();
+    std::thread([result, file = std::move(file)] {
+        process(file, *result);
+        result->ready = true;
+    }).detach();
+    return result;
+}
