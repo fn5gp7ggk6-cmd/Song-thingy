@@ -1,6 +1,11 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/EditorPauseLayer.hpp>
+#include <cstdlib>
+#include <functional>
+#include <sstream>
 #include <algorithm>
 #include <map>
 #include "audio.hpp"
@@ -38,18 +43,60 @@ class SpectrogramNode : public CCNode {
         return static_cast<PlayLayer*>(m_game)->timeForPos(pos, 0, 0, false, 0);
     }
 
-    void rebuildCues() {
-        std::vector<std::pair<float, SFXTriggerGameObject*>> triggers;
-        for (auto obj : CCArrayExt<GameObject*>(m_game->m_objects)) {
-            // 1934 = song trigger, 3605 = edit song trigger
-            if (obj->m_objectID != 1934 && obj->m_objectID != 3605) continue;
-            auto trigger = static_cast<SFXTriggerGameObject*>(obj);
-            if (trigger->m_isTouchTriggered || trigger->m_isSpawnTriggered) continue;
-            // only the main song channel
-            if (auto song = typeinfo_cast<SongTriggerGameObject*>(obj))
-                if (song->m_songChannel != 0 || song->m_prep) continue;
-            triggers.push_back({timeAt(obj->getPosition()), trigger});
+    struct Trigger {
+        GameObject* object;
+        std::vector<int> groups;
+        int target = 0;          // group a spawn trigger activates
+        float delay = 0.f;       // spawn delay in seconds
+        bool spawned = false;    // only runs when spawned
+    };
+
+    Trigger readTrigger(GameObject* obj) {
+        // Saved level data is "key,value,key,value,..."
+        std::istringstream data(std::string(obj->getSaveString(m_game)));
+        Trigger t{obj};
+        std::string key, value;
+        while (std::getline(data, key, ',') && std::getline(data, value, ',')) {
+            if (key == "51") t.target = std::atoi(value.c_str());
+            else if (key == "63") t.delay = std::atof(value.c_str());
+            else if (key == "62") t.spawned = value == "1";
+            else if (key == "57") {
+                std::istringstream list(value);
+                std::string group;
+                while (std::getline(list, group, '.')) t.groups.push_back(std::atoi(group.c_str()));
+            }
         }
+        return t;
+    }
+
+    void rebuildCues() {
+        std::vector<Trigger> all;
+        for (auto obj : CCArrayExt<GameObject*>(m_game->m_objects)) {
+            // song, edit song and spawn triggers
+            int id = obj->m_objectID;
+            if (id == 1934 || id == 3605 || id == 1268) all.push_back(readTrigger(obj));
+        }
+
+        std::vector<std::pair<float, SFXTriggerGameObject*>> triggers;
+        int budget = 2000; // stops spawn loops
+        std::function<void(Trigger const&, float, int)> activate =
+            [&](Trigger const& t, float time, int depth) {
+                if (depth > 32 || --budget < 0) return;
+                if (t.object->m_objectID == 1268) {
+                    for (auto const& child : all)
+                        if (child.spawned && std::find(child.groups.begin(), child.groups.end(), t.target) != child.groups.end())
+                            activate(child, time + std::max(0.f, t.delay), depth + 1);
+                    return;
+                }
+                // only the main song channel
+                if (auto song = typeinfo_cast<SongTriggerGameObject*>(t.object))
+                    if (song->m_songChannel != 0 || song->m_prep) return;
+                triggers.push_back({time, static_cast<SFXTriggerGameObject*>(t.object)});
+            };
+
+        // Start from triggers hit by position. Touch triggers are assumed to be touched.
+        for (auto const& t : all)
+            if (!t.spawned) activate(t, timeAt(t.object->getPosition()), 0);
         std::stable_sort(triggers.begin(), triggers.end(),
             [](auto const& a, auto const& b) { return a.first < b.first; });
 
@@ -100,6 +147,7 @@ class SpectrogramNode : public CCNode {
     void update(float dt) override {
         m_draw->clear();
         auto mod = Mod::get();
+        setVisible(mod->getSettingValue<bool>("enabled"));
         if (!mod->getSettingValue<bool>("enabled")) return;
 
         m_timer += dt;
@@ -193,6 +241,43 @@ class $modify(LevelEditorLayer) {
     bool init(GJGameLevel* level, bool noUI) {
         if (!LevelEditorLayer::init(level, noUI)) return false;
         SpectrogramNode::attach(this, this, 99);
+        return true;
+    }
+};
+
+static void addSpectrogramToggle(CCNode* menuLayer, CCNode* game, CCPoint position) {
+    auto toggler = CCMenuItemExt::createTogglerWithStandardSprites(0.7f, [game](CCMenuItemToggler*) {
+        bool enabled = !Mod::get()->getSettingValue<bool>("enabled");
+        Mod::get()->setSettingValue<bool>("enabled", enabled);
+        if (game)
+            if (auto node = game->getChildByID("spectrogram"_spr)) node->setVisible(enabled);
+    });
+    toggler->toggle(Mod::get()->getSettingValue<bool>("enabled"));
+
+    auto menu = CCMenu::create();
+    menu->setPosition(position);
+    menu->addChild(toggler);
+    auto label = CCLabelBMFont::create("Spectrogram", "bigFont.fnt");
+    label->setScale(0.3f);
+    label->setPosition({0.f, -18.f});
+    menu->addChild(label);
+    menu->setID("spectrogram-toggle"_spr);
+    menuLayer->addChild(menu, 10);
+}
+
+class $modify(PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+        auto size = CCDirector::get()->getWinSize();
+        addSpectrogramToggle(this, PlayLayer::get(), {35.f, size.height - 28.f});
+    }
+};
+
+class $modify(EditorPauseLayer) {
+    bool init(LevelEditorLayer* editor) {
+        if (!EditorPauseLayer::init(editor)) return false;
+        auto size = CCDirector::get()->getWinSize();
+        addSpectrogramToggle(this, editor, {size.width / 2.f, size.height - 28.f});
         return true;
     }
 };
