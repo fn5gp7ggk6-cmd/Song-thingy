@@ -68,32 +68,39 @@ static void process(std::vector<uint8_t> const& file, Spectrogram& out) {
     out.data.assign(cols * BANDS, 0);
     std::vector<std::complex<float>> buf(N);
 
-    // log-spaced bands, 40 Hz to 16 kHz
-    int edges[BANDS + 1];
+    // Band edges in FFT bins, on the mel scale from 0 to 16 kHz (like Audacity)
+    float edges[BANDS + 1];
+    float top = 2595.f * std::log10(1.f + 16000.f / 700.f);
     for (int b = 0; b <= BANDS; b++) {
-        float hz = 40.f * std::pow(400.f, (float)b / BANDS);
-        edges[b] = std::clamp((int)(hz * N / rate), 1, N / 2 - 1);
+        float hz = 700.f * (std::pow(10.f, top * b / BANDS / 2595.f) - 1.f);
+        edges[b] = std::min(hz * N / rate, N / 2 - 2.f);
     }
 
+    std::vector<float> mag(N / 2);
     for (size_t c = 0; c < cols; c++) {
         long long start = (long long)(c * rate / COLS_PER_SEC) - N / 2;
         for (int i = 0; i < N; i++) {
             long long f = start + i;
-            float s = 0.f;
+            float v = 0.f;
             if (f >= 0 && f < (long long)frames) {
-                for (int ch = 0; ch < channels; ch++) s += pcm[f * channels + ch];
-                s /= 32768.f * channels;
+                for (int ch = 0; ch < channels; ch++) v += pcm[f * channels + ch];
+                v /= 32768.f * channels;
             }
-            float window = 0.5f - 0.5f * std::cos(6.2831853f * i / (N - 1));
-            buf[i] = s * window;
+            buf[i] = v * (0.5f - 0.5f * std::cos(6.2831853f * i / (N - 1)));
         }
         fft(buf);
+        for (int k = 0; k < N / 2; k++) mag[k] = std::abs(buf[k]);
         for (int b = 0; b < BANDS; b++) {
-            float peak = 0.f;
-            for (int k = edges[b]; k <= std::max(edges[b], edges[b + 1] - 1); k++)
-                peak = std::max(peak, std::abs(buf[k]));
+            float lo = edges[b], hi = edges[b + 1], peak = 0.f;
+            if (hi - lo < 1.f) { // narrower than one bin: interpolate
+                float mid = (lo + hi) / 2.f;
+                int k = (int)mid;
+                peak = mag[k] + (mag[k + 1] - mag[k]) * (mid - k);
+            }
+            else for (int k = (int)lo; k < (int)hi; k++) peak = std::max(peak, mag[k]);
             float db = 20.f * std::log10(peak / (N / 4.f) + 1e-9f);
-            out.data[c * BANDS + b] = (uint8_t)std::clamp((db + 70.f) / 70.f * 255.f, 0.f, 255.f);
+            // Audacity's defaults: 20 dB gain, 80 dB range
+            out.data[c * BANDS + b] = (uint8_t)std::clamp((db + 100.f) / 80.f * 255.f, 0.f, 255.f);
         }
     }
     std::free(pcm);

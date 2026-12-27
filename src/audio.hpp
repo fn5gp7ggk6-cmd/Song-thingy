@@ -4,8 +4,8 @@
 #include <memory>
 #include <vector>
 
-constexpr int BANDS = 32;
-constexpr int COLS_PER_SEC = 100;
+constexpr int BANDS = 128;
+constexpr int COLS_PER_SEC = 200;
 
 struct Spectrogram {
     std::vector<uint8_t> data;       // BANDS values per column
