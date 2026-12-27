@@ -1,6 +1,5 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
-#include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/EditorPauseLayer.hpp>
@@ -8,6 +7,7 @@
 #include <cstdlib>
 #include <functional>
 #include <sstream>
+#include <tuple>
 #include <algorithm>
 #include <array>
 #include <map>
@@ -31,30 +31,8 @@ class SpectrogramNode : public CCNode {
     std::vector<CCSprite*> m_sprites;
     std::map<std::pair<Spectrogram*, int>, Ref<CCTexture2D>> m_tiles;
     unsigned int m_objectCount = 0;
-    std::vector<Cue> m_live; // what actually played this attempt
-    Layer m_current{};       // song of the last trigger hit
-    int m_channel = 0;       // its channel
-
-    bool isPlaying() const {
-        return !m_editor || m_editor->m_playbackMode != PlaybackMode::Not;
-    }
-
-    // Everything from the player's position onwards is replaced
-    void changeSong(bool audible) {
-        float now = timeAt(m_game->m_player1->getPosition());
-        std::erase_if(m_live, [now](Cue const& c) { return c.from >= now && c.from > 0.f; });
-        Cue cue{now, {}};
-        if (audible) cue.layers.push_back(m_current);
-        m_live.push_back(cue);
-    }
-
-    void startLive() {
-        if (!m_live.empty()) return;
-        if (m_cues.empty()) rebuildCues();
-        m_live.push_back(m_cues.front()); // the level's own song
-        m_current = {};
-        m_channel = 0;
-    }
+    static constexpr float STEP = 15.f; // level units between timing samples
+    std::vector<float> m_table;         // levels only: time at every STEP of x
     std::map<std::string, std::shared_ptr<Spectrogram>> m_cache;
     std::vector<Cue> m_cues;
     float m_timer = 1.f;
@@ -73,6 +51,13 @@ class SpectrogramNode : public CCNode {
 
     // Same calculation the song line / start positions use (speed portals, teleports)
     float timeAt(CCPoint pos) {
+        // In a level, use the timing saved when it loaded, so restarting or
+        // changing start position can't move the song
+        if (!m_table.empty()) {
+            float f = std::max(0.f, pos.x) / STEP;
+            size_t i = std::min((size_t)f, m_table.size() - 2);
+            return m_table[i] + (m_table[i + 1] - m_table[i]) * (f - i);
+        }
         if (m_editor)
             return m_editor->m_drawGridLayer->timeForPos(pos, 0, 0, false, false, false, 0);
         return static_cast<PlayLayer*>(m_game)->timeForPos(pos, 0, 0, false, 0);
@@ -112,6 +97,17 @@ class SpectrogramNode : public CCNode {
             }
         }
         return t;
+    }
+
+    // Sample the game's timing over the whole level, once
+    void buildTable() {
+        float end = 0.f;
+        for (auto obj : CCArrayExt<GameObject*>(m_game->m_objects))
+            end = std::max(end, obj->getPositionX());
+        std::vector<float> table;
+        for (float x = 0.f; x <= end + 3000.f; x += STEP)
+            table.push_back(timeAt({x, 0.f}));
+        m_table = std::move(table);
     }
 
     // A "load prep" trigger takes its song and start offset from the
@@ -173,7 +169,8 @@ class SpectrogramNode : public CCNode {
         // Triggers on the same spot: stops/edits run before new songs, so a stop
         // placed there to end the old song doesn't cancel the new one
         auto order = [](Event const& e) {
-            return std::make_pair(std::lround(e.time * 20.f), e.trigger->m_objectID == 1934 ? 1 : 0);
+            return std::make_tuple(std::lround(e.time * 20.f),
+                e.trigger->m_objectID == 1934 ? 1 : 0, e.channel);
         };
         std::stable_sort(triggers.begin(), triggers.end(),
             [&](auto const& a, auto const& b) { return order(a) < order(b); });
@@ -259,15 +256,15 @@ class SpectrogramNode : public CCNode {
         if (!isVisible()) return;
 
         // Rebuild the song timeline only when it can have changed
-        bool playtesting = m_editor && isPlaying();
-        if (isPlaying()) startLive();
-        else m_live.clear();
+        bool playtesting = m_editor && m_editor->m_playbackMode != PlaybackMode::Not;
         unsigned int count = m_game->m_objects->count();
         m_timer += dt;
-        if (m_cues.empty() || (!playtesting && m_timer >= 0.5f &&
-                (count != m_objectCount || m_timer >= (m_editor ? 1.f : 5.f)))) {
+        // Levels build it once; the editor refreshes it while you edit
+        if (m_cues.empty() || (m_editor && !playtesting && m_timer >= 0.5f &&
+                (count != m_objectCount || m_timer >= 1.f))) {
             m_timer = 0.f;
             m_objectCount = count;
+            if (!m_editor) buildTable();
             rebuildCues();
         }
 
@@ -302,9 +299,9 @@ class SpectrogramNode : public CCNode {
             float perSecond = segment / (t1 - t0);
 
             for (float a = t0; a < t1;) {
-                Cue const* cue = &(isPlaying() ? m_live : m_cues).front();
+                Cue const* cue = &m_cues.front();
                 float b = t1; // where the next song change cuts this slice
-                for (auto const& c : isPlaying() ? m_live : m_cues) {
+                for (auto const& c : m_cues) {
                     if (c.from <= a) cue = &c;
                     else { b = std::min(b, c.from); break; }
                 }
@@ -353,29 +350,6 @@ class SpectrogramNode : public CCNode {
     }
 
 public:
-    void onReset() { m_live.clear(); }
-
-    void onSong(SongTriggerGameObject* trigger) {
-        if (!isPlaying() || trigger->m_volume <= 0.f) return;
-        auto resolved = resolveSong(trigger);
-        if (resolved.prep) return;
-        startLive();
-        float now = timeAt(m_game->m_player1->getPosition());
-        m_current = {
-            now, resolved.start / 1000.f,
-            loadSong(MusicDownloadManager::sharedState()->pathForSong(resolved.song))
-        };
-        m_channel = resolved.channel;
-        changeSong(true);
-    }
-
-    void onSongEdit(SongTriggerGameObject* trigger) {
-        // stops and mutes only matter if they target the song being shown
-        if (!isPlaying() || readTrigger(trigger).channel != m_channel) return;
-        startLive();
-        if (trigger->m_stop) changeSong(false);
-        else if (trigger->m_changeVolume) changeSong(trigger->m_volume > 0.f);
-    }
 
     static void attach(GJBaseGameLayer* game, LevelEditorLayer* editor, int z) {
         auto node = new SpectrogramNode();
@@ -391,28 +365,7 @@ public:
     }
 };
 
-static SpectrogramNode* findSpectrogram(CCNode* game) {
-    return static_cast<SpectrogramNode*>(game->getChildByID("spectrogram"_spr));
-}
-
-class $modify(GJBaseGameLayer) {
-    void activateSongTrigger(SongTriggerGameObject* object) {
-        GJBaseGameLayer::activateSongTrigger(object);
-        if (auto node = findSpectrogram(this)) node->onSong(object);
-    }
-
-    void activateSongEditTrigger(SongTriggerGameObject* object) {
-        GJBaseGameLayer::activateSongEditTrigger(object);
-        if (auto node = findSpectrogram(this)) node->onSongEdit(object);
-    }
-};
-
 class $modify(PlayLayer) {
-    void resetLevel() {
-        if (auto node = findSpectrogram(this)) node->onReset();
-        PlayLayer::resetLevel();
-    }
-
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
         SpectrogramNode::attach(this, nullptr, 9);
