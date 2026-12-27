@@ -41,7 +41,9 @@ class SpectrogramNode : public CCNode {
         m_cues.clear();
         m_cues.push_back({
             0.f, m_game->m_levelSettings->m_songOffset,
-            loadSong(m_game->m_level->getAudioFileName())
+                        loadSong(m_game->m_level->m_songID
+                ? MusicDownloadManager::sharedState()->pathForSong(m_game->m_level->m_songID)
+                : m_game->m_level->getAudioFileName())
         });
         for (auto obj : CCArrayExt<GameObject*>(m_game->m_objects)) {
             if (obj->m_objectID != 1934) continue; // song trigger
