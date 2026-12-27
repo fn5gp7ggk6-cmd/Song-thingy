@@ -1,5 +1,6 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/EditorPauseLayer.hpp>
@@ -8,6 +9,7 @@
 #include <functional>
 #include <sstream>
 #include <algorithm>
+#include <array>
 #include <map>
 #include "audio.hpp"
 
@@ -20,12 +22,39 @@ class SpectrogramNode : public CCNode {
     struct Cue { float from; std::vector<Layer> layers; };
     struct Channel { Layer song; bool muted = false; bool playing = false; };
 
-    static constexpr int WIDTH = 512; // spectrogram texture columns
+    static constexpr int TILE = 1024;   // song columns per texture
+    static constexpr int SEGMENTS = 48; // screen slices with exact timing
 
     GJBaseGameLayer* m_game = nullptr;
     LevelEditorLayer* m_editor = nullptr;
-    CCSprite* m_sprite = nullptr;
-    std::vector<uint8_t> m_pixels = std::vector<uint8_t>(WIDTH * BANDS * 4);
+    CCLayerColor* m_back = nullptr;
+    std::vector<CCSprite*> m_sprites;
+    std::map<std::pair<Spectrogram*, int>, Ref<CCTexture2D>> m_tiles;
+    unsigned int m_objectCount = 0;
+    std::vector<Cue> m_live; // what actually played this attempt
+    Layer m_current{};       // song of the last trigger hit
+    int m_channel = 0;       // its channel
+
+    bool isPlaying() const {
+        return !m_editor || m_editor->m_playbackMode != PlaybackMode::Not;
+    }
+
+    // Everything from the player's position onwards is replaced
+    void changeSong(bool audible) {
+        float now = timeAt(m_game->m_player1->getPosition());
+        std::erase_if(m_live, [now](Cue const& c) { return c.from >= now && c.from > 0.f; });
+        Cue cue{now, {}};
+        if (audible) cue.layers.push_back(m_current);
+        m_live.push_back(cue);
+    }
+
+    void startLive() {
+        if (!m_live.empty()) return;
+        if (m_cues.empty()) rebuildCues();
+        m_live.push_back(m_cues.front()); // the level's own song
+        m_current = {};
+        m_channel = 0;
+    }
     std::map<std::string, std::shared_ptr<Spectrogram>> m_cache;
     std::vector<Cue> m_cues;
     float m_timer = 1.f;
@@ -52,7 +81,9 @@ class SpectrogramNode : public CCNode {
     struct Trigger {
         GameObject* object;
         std::vector<int> groups;
-        int target = 0;          // group a spawn trigger activates
+        int target = 0;          // group this trigger activates
+        int channel = 0;         // song channel
+        bool activate = false;   // "Activate Group" on count/collision triggers
         float delay = 0.f;       // spawn delay in seconds
         bool spawned = false;    // only runs when spawned
     };
@@ -65,6 +96,8 @@ class SpectrogramNode : public CCNode {
         while (std::getline(data, key, ',') && std::getline(data, value, ',')) {
             if (key == "51") t.target = std::atoi(value.c_str());
             else if (key == "63") t.delay = std::atof(value.c_str());
+            else if (key == "432") t.channel = std::atoi(value.c_str());
+            else if (key == "56") t.activate = value == "1";
             else if (key == "62") t.spawned = value == "1";
             else if (key == "57") {
                 std::istringstream list(value);
@@ -78,17 +111,23 @@ class SpectrogramNode : public CCNode {
     void rebuildCues() {
         std::vector<Trigger> all;
         for (auto obj : CCArrayExt<GameObject*>(m_game->m_objects)) {
-            // song, edit song and spawn triggers
-            int id = obj->m_objectID;
-            if (id == 1934 || id == 3605 || id == 1268) all.push_back(readTrigger(obj));
+            switch (obj->m_objectID) {
+                // song, edit song, then spawn / count / instant count / collision / item compare
+                case 1934: case 3605: case 1268: case 1611: case 1811: case 1815: case 3620:
+                    all.push_back(readTrigger(obj));
+            }
         }
 
-        std::vector<std::pair<float, SFXTriggerGameObject*>> triggers;
+        struct Event { float time; SFXTriggerGameObject* trigger; int channel; };
+        std::vector<Event> triggers;
         int budget = 2000; // stops spawn loops
         std::function<void(Trigger const&, float, int)> activate =
             [&](Trigger const& t, float time, int depth) {
                 if (depth > 32 || --budget < 0) return;
-                if (t.object->m_objectID == 1268) {
+                int id = t.object->m_objectID;
+                if (id != 1934 && id != 3605) {
+                    // Conditions can't be predicted, so they are assumed to be met
+                    if (id != 1268 && id != 3620 && !t.activate) return;
                     for (auto const& child : all)
                         if (child.spawned && std::find(child.groups.begin(), child.groups.end(), t.target) != child.groups.end())
                             activate(child, time + std::max(0.f, t.delay), depth + 1);
@@ -96,7 +135,7 @@ class SpectrogramNode : public CCNode {
                 }
                 if (auto song = typeinfo_cast<SongTriggerGameObject*>(t.object))
                     if (song->m_prep) return; // preload only
-                triggers.push_back({time, static_cast<SFXTriggerGameObject*>(t.object)});
+                triggers.push_back({time, static_cast<SFXTriggerGameObject*>(t.object), t.channel});
             };
 
         // Start from triggers hit by position. Touch triggers are assumed to be touched.
@@ -104,8 +143,8 @@ class SpectrogramNode : public CCNode {
             if (!t.spawned) activate(t, timeAt(t.object->getPosition()), 0);
         // Triggers on the same spot: stops/edits run before new songs, so a stop
         // placed there to end the old song doesn't cancel the new one
-        auto order = [](std::pair<float, SFXTriggerGameObject*> const& e) {
-            return std::make_pair(std::lround(e.first * 20.f), e.second->m_objectID == 1934 ? 1 : 0);
+        auto order = [](Event const& e) {
+            return std::make_pair(std::lround(e.time * 20.f), e.trigger->m_objectID == 1934 ? 1 : 0);
         };
         std::stable_sort(triggers.begin(), triggers.end(),
             [&](auto const& a, auto const& b) { return order(a) < order(b); });
@@ -125,10 +164,11 @@ class SpectrogramNode : public CCNode {
         };
         snapshot(0.f);
 
-        for (auto [time, trigger] : triggers) {
-            auto song = typeinfo_cast<SongTriggerGameObject*>(trigger);
-            auto& channel = channels[song ? song->m_songChannel : 0];
+        for (auto [time, trigger, id] : triggers) {
+            auto& channel = channels[id];
             if (trigger->m_objectID == 1934) {
+                if (trigger->m_volume > 0.f)
+                    for (auto& [other, state] : channels) state.playing = false;
                 channel.song = {
                     time, trigger->m_start / 1000.f,
                     loadSong(MusicDownloadManager::sharedState()->pathForSong(trigger->m_soundID))
@@ -143,17 +183,44 @@ class SpectrogramNode : public CCNode {
         }
     }
 
-    // Audacity's classic colours: grey, blue, magenta, red, white
-    static void color(int value, uint8_t* out) {
-        static constexpr int stops[5][3] = {
-            {40, 40, 45}, {97, 150, 255}, {230, 25, 230}, {255, 0, 0}, {255, 255, 255}
+    // Spek's palette: black, blue, purple, red, orange, yellow, white (as RGB565)
+    static uint16_t color(int value) {
+        static constexpr int stops[7][3] = {
+            {0, 0, 0}, {10, 10, 110}, {120, 0, 150}, {215, 20, 40},
+            {255, 130, 0}, {255, 235, 40}, {255, 255, 255}
         };
-        float f = value / 255.f * 4.f;
-        int i = std::min((int)f, 3);
+        float f = value / 255.f * 6.f;
+        int i = std::min((int)f, 5);
         f -= i;
-        for (int c = 0; c < 3; c++)
-            out[c] = (uint8_t)(stops[i][c] + (stops[i + 1][c] - stops[i][c]) * f);
-        out[3] = 255;
+        int c[3];
+        for (int k = 0; k < 3; k++) c[k] = stops[i][k] + (stops[i + 1][k] - stops[i][k]) * f;
+        return (uint16_t)(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3));
+    }
+
+    // Each piece of a song is turned into a texture once, then only moved and scaled
+    CCTexture2D* tile(Spectrogram* spec, int index) {
+        auto key = std::make_pair(spec, index);
+        if (m_tiles.contains(key)) return m_tiles[key];
+        if (m_tiles.size() >= 64) m_tiles.clear(); // about 64 MB
+
+        static const auto palette = [] {
+            std::array<uint16_t, 256> table;
+            for (int v = 0; v < 256; v++) table[v] = color(v);
+            return table;
+        }();
+        std::vector<uint16_t> pixels(TILE * BANDS, 0);
+        long cols = spec->data.size() / BANDS;
+        for (long x = 0; x < TILE && index * TILE + x < cols; x++) {
+            auto column = &spec->data[(index * TILE + x) * BANDS];
+            for (int b = 0; b < BANDS; b++) // texture row 0 is the top
+                pixels[(BANDS - 1 - b) * TILE + x] = palette[column[b]];
+        }
+        auto texture = new CCTexture2D();
+        texture->initWithData(pixels.data(), kCCTexture2DPixelFormat_RGB565,
+            TILE, BANDS, CCSize(TILE, BANDS));
+        m_tiles[key] = texture;
+        texture->release();
+        return texture;
     }
 
     void update(float dt) override {
@@ -161,21 +228,33 @@ class SpectrogramNode : public CCNode {
         setVisible(mod->getSettingValue<bool>("enabled"));
         if (!isVisible()) return;
 
+        // Rebuild the song timeline only when it can have changed
+        bool playtesting = m_editor && isPlaying();
+        if (isPlaying()) startLive();
+        else m_live.clear();
+        unsigned int count = m_game->m_objects->count();
         m_timer += dt;
-        if (m_timer >= 0.5f) {
+        if (m_cues.empty() || (!playtesting && m_timer >= 0.5f &&
+                (count != m_objectCount || m_timer >= (m_editor ? 1.f : 5.f)))) {
             m_timer = 0.f;
+            m_objectCount = count;
             rebuildCues();
         }
-        if (m_cues.empty()) return;
 
         // Sit above the build toolbar while editing, at the very bottom otherwise
         float bottom = 0.f;
-        if (m_editor && m_editor->m_playbackMode == PlaybackMode::Not && m_editor->m_editorUI)
+        if (m_editor && !playtesting && m_editor->m_editorUI)
             bottom = m_editor->m_editorUI->m_toolbarHeight;
 
         float width = CCDirector::get()->getWinSize().width;
         float height = mod->getSettingValue<int64_t>("height");
+        auto opacity = (GLubyte)(mod->getSettingValue<int64_t>("opacity") * 255 / 100);
+        float scale = CCDirector::get()->getContentScaleFactor();
         auto layer = m_game->m_objectLayer;
+
+        m_back->setContentSize({width, height});
+        m_back->setPosition({0.f, bottom});
+        m_back->setOpacity(opacity);
 
         // Screen x -> level x (includes camera and zoom) -> level time
         auto levelTime = [&](float screenX) {
@@ -183,69 +262,126 @@ class SpectrogramNode : public CCNode {
             return timeAt({levelX, 0.f});
         };
 
-        constexpr int SPAN = 4; // exact time every 4 columns, interpolated between
-        float times[WIDTH + 1];
-        for (int x = 0; x <= WIDTH; x += SPAN) times[x] = levelTime(width * x / WIDTH);
-        for (int x = 0; x < WIDTH; x++)
-            if (x % SPAN) {
-                int a = x - x % SPAN;
-                times[x] = times[a] + (times[a + SPAN] - times[a]) * (x % SPAN) / SPAN;
+        size_t used = 0;
+        float t1 = levelTime(0.f);
+        for (int i = 0; i < SEGMENTS; i++) {
+            float x0 = width * i / SEGMENTS, segment = width / SEGMENTS;
+            float t0 = t1;
+            t1 = levelTime(x0 + segment);
+            if (t1 <= t0) continue;
+            float perSecond = segment / (t1 - t0);
+
+            for (float a = t0; a < t1;) {
+                Cue const* cue = &(isPlaying() ? m_live : m_cues).front();
+                float b = t1; // where the next song change cuts this slice
+                for (auto const& c : isPlaying() ? m_live : m_cues) {
+                    if (c.from <= a) cue = &c;
+                    else { b = std::min(b, c.from); break; }
+                }
+
+                bool first = true;
+                for (auto const& song : cue->layers) {
+                    if (!song.spec || !song.spec->ready || song.spec->data.empty()) continue;
+                    double cols = song.spec->data.size() / BANDS;
+                    double start = (song.start + a - song.time) * COLS_PER_SEC;
+                    double from = std::max(0.0, start);
+                    double to = std::min(cols, start + (b - a) * COLS_PER_SEC);
+
+                    while (to - from > 0.001) {
+                        int index = (int)(from / TILE);
+                        double end = std::min(to, (index + 1.0) * TILE);
+                        auto texture = tile(song.spec.get(), index);
+                        if (used == m_sprites.size()) {
+                            auto sprite = CCSprite::createWithTexture(texture);
+                            sprite->setAnchorPoint({0.f, 0.f});
+                            addChild(sprite);
+                            m_sprites.push_back(sprite);
+                        }
+                        auto sprite = m_sprites[used++];
+                        sprite->setTexture(texture);
+                        sprite->setTextureRect({
+                            (float)(from - index * TILE) / scale, 0.f,
+                            (float)(end - from) / scale, BANDS / scale
+                        });
+                        float left = x0 + (a - t0 + (from - start) / COLS_PER_SEC) * perSecond;
+                        float wide = (end - from) / COLS_PER_SEC * perSecond;
+                        sprite->setPosition({left, bottom});
+                        sprite->setScaleX(wide / ((end - from) / scale));
+                        sprite->setScaleY(height / (BANDS / scale));
+                        sprite->setOpacity(opacity);
+                        // other song channels are added on top
+                        sprite->setBlendFunc({GL_SRC_ALPHA, (GLenum)(first ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE)});
+                        sprite->setVisible(true);
+                        from = end;
+                    }
+                    first = false;
+                }
+                a = b;
             }
-
-        for (int x = 0; x < WIDTH; x++) {
-            float t = times[x];
-            Cue const* cue = &m_cues.front();
-            for (auto const& c : m_cues)
-                if (c.from <= t) cue = &c;
-
-            uint8_t values[BANDS] = {};
-            for (auto const& song : cue->layers) {
-                if (!song.spec || !song.spec->ready) continue;
-                auto const& data = song.spec->data;
-                long cols = data.size() / BANDS;
-                long from = (long)((song.start + t - song.time) * COLS_PER_SEC);
-                long length = std::max(1L, (long)(std::abs(times[x + 1] - t) * COLS_PER_SEC));
-                if (from < 0) continue;
-                for (long c = from; c < std::min(cols, from + length); c++)
-                    for (int b = 0; b < BANDS; b++)
-                        values[b] = std::max(values[b], data[c * BANDS + b]);
-            }
-            for (int b = 0; b < BANDS; b++) // texture row 0 is the top
-                color(values[b], &m_pixels[((BANDS - 1 - b) * WIDTH + x) * 4]);
         }
-
-        auto texture = new CCTexture2D();
-        texture->initWithData(m_pixels.data(), kCCTexture2DPixelFormat_RGBA8888,
-            WIDTH, BANDS, CCSize(WIDTH, BANDS));
-        if (!m_sprite) {
-            m_sprite = CCSprite::createWithTexture(texture);
-            m_sprite->setAnchorPoint({0.f, 0.f});
-            addChild(m_sprite);
-        }
-        else m_sprite->setTexture(texture);
-        texture->release();
-
-        auto size = m_sprite->getContentSize();
-        m_sprite->setPosition({0.f, bottom});
-        m_sprite->setScaleX(width / size.width);
-        m_sprite->setScaleY(height / size.height);
-        m_sprite->setOpacity(mod->getSettingValue<int64_t>("opacity") * 255 / 100);
+        for (; used < m_sprites.size(); used++) m_sprites[used]->setVisible(false);
     }
 
 public:
+    void onReset() { m_live.clear(); }
+
+    void onSong(SongTriggerGameObject* trigger) {
+        if (!isPlaying() || trigger->m_prep || trigger->m_volume <= 0.f) return;
+        startLive();
+        // m_start is the trigger's start offset in milliseconds
+        float now = timeAt(m_game->m_player1->getPosition());
+        m_current = {
+            now, trigger->m_start / 1000.f,
+            loadSong(MusicDownloadManager::sharedState()->pathForSong(trigger->m_soundID))
+        };
+        m_channel = trigger->m_songChannel;
+        changeSong(true);
+    }
+
+    void onSongEdit(SongTriggerGameObject* trigger) {
+        // stops and mutes only matter if they target the song being shown
+        if (!isPlaying() || trigger->m_songChannel != m_channel) return;
+        startLive();
+        if (trigger->m_stop) changeSong(false);
+        else if (trigger->m_changeVolume) changeSong(trigger->m_volume > 0.f);
+    }
+
     static void attach(GJBaseGameLayer* game, LevelEditorLayer* editor, int z) {
         auto node = new SpectrogramNode();
         node->init();
         node->autorelease();
         node->m_game = game;
         node->m_editor = editor;
+        node->m_back = CCLayerColor::create(ccc4(0, 0, 0, 255));
+        node->addChild(node->m_back, -1);
         node->setID("spectrogram"_spr);
         game->addChild(node, z);
         node->scheduleUpdate();
     }
 };
 
+static SpectrogramNode* findSpectrogram(CCNode* game) {
+    return static_cast<SpectrogramNode*>(game->getChildByID("spectrogram"_spr));
+}
+
+class $modify(GJBaseGameLayer) {
+    void activateSongTrigger(SongTriggerGameObject* object) {
+        GJBaseGameLayer::activateSongTrigger(object);
+        if (auto node = findSpectrogram(this)) node->onSong(object);
+    }
+
+    void activateSongEditTrigger(SongTriggerGameObject* object) {
+        GJBaseGameLayer::activateSongEditTrigger(object);
+        if (auto node = findSpectrogram(this)) node->onSongEdit(object);
+    }
+};
+
 class $modify(PlayLayer) {
+    void resetLevel() {
+        if (auto node = findSpectrogram(this)) node->onReset();
+        PlayLayer::resetLevel();
+    }
+
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
         SpectrogramNode::attach(this, nullptr, 9);
