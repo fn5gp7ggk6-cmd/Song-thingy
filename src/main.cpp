@@ -8,8 +8,9 @@
 using namespace geode::prelude;
 
 class SpectrogramNode : public CCNode {
-    // From level time `time` on, `spec` plays starting at `start` seconds into the song
-    struct Cue { float time; float start; std::shared_ptr<Spectrogram> spec; };
+    // Used from level time `from` on. `spec` started at level time `time`, `start` seconds
+    // into the song. A null spec means nothing is playing.
+    struct Cue { float from; float time; float start; std::shared_ptr<Spectrogram> spec; };
 
     GJBaseGameLayer* m_game = nullptr;
     LevelEditorLayer* m_editor = nullptr;
@@ -38,26 +39,47 @@ class SpectrogramNode : public CCNode {
     }
 
     void rebuildCues() {
-        m_cues.clear();
-        m_cues.push_back({
-            0.f, m_game->m_levelSettings->m_songOffset,
-                        loadSong(m_game->m_level->m_songID
-                ? MusicDownloadManager::sharedState()->pathForSong(m_game->m_level->m_songID)
-                : m_game->m_level->getAudioFileName())
-        });
+        std::vector<std::pair<float, SFXTriggerGameObject*>> triggers;
         for (auto obj : CCArrayExt<GameObject*>(m_game->m_objects)) {
-            if (obj->m_objectID != 1934) continue; // song trigger
-            auto song = static_cast<SongTriggerGameObject*>(obj);
-            // skip preload-only, other channels, and triggers not activated by x position
-            if (song->m_prep || song->m_songChannel != 0) continue;
-            if (song->m_isTouchTriggered || song->m_isSpawnTriggered) continue;
-            m_cues.push_back({
-                timeAt(song->getPosition()), song->m_start / 1000.f,
-                loadSong(MusicDownloadManager::sharedState()->pathForSong(song->m_soundID))
-            });
+            // 1934 = song trigger, 3605 = edit song trigger
+            if (obj->m_objectID != 1934 && obj->m_objectID != 3605) continue;
+            auto trigger = static_cast<SFXTriggerGameObject*>(obj);
+            if (trigger->m_isTouchTriggered || trigger->m_isSpawnTriggered) continue;
+            // only the main song channel
+            if (auto song = typeinfo_cast<SongTriggerGameObject*>(obj))
+                if (song->m_songChannel != 0 || song->m_prep) continue;
+            triggers.push_back({timeAt(obj->getPosition()), trigger});
         }
-        std::stable_sort(m_cues.begin() + 1, m_cues.end(),
-            [](Cue const& a, Cue const& b) { return a.time < b.time; });
+        std::stable_sort(triggers.begin(), triggers.end(),
+            [](auto const& a, auto const& b) { return a.first < b.first; });
+
+        auto level = m_game->m_level;
+        Cue playing = {
+            0.f, 0.f, m_game->m_levelSettings->m_songOffset,
+            loadSong(level->m_songID
+                ? MusicDownloadManager::sharedState()->pathForSong(level->m_songID)
+                : level->getAudioFileName())
+        };
+        bool muted = false;
+        m_cues = {playing};
+
+        for (auto [time, trigger] : triggers) {
+            if (trigger->m_objectID == 1934) {
+                playing = {
+                    time, time, trigger->m_start / 1000.f,
+                    loadSong(MusicDownloadManager::sharedState()->pathForSong(trigger->m_soundID))
+                };
+                muted = trigger->m_volume <= 0.f;
+            }
+            else if (trigger->m_stop) playing.spec = nullptr;
+            else if (trigger->m_changeVolume) muted = trigger->m_volume <= 0.f;
+            else continue;
+
+            Cue cue = playing;
+            cue.from = time;
+            if (muted) cue.spec = nullptr;
+            m_cues.push_back(cue);
+        }
     }
 
     static ccColor4F color(float v, float alpha) {
@@ -113,7 +135,7 @@ class SpectrogramNode : public CCNode {
 
             Cue const* cue = &m_cues.front();
             for (auto const& c : m_cues)
-                if (c.time <= t) cue = &c;
+                if (c.from <= t) cue = &c;
             if (!cue->spec || !cue->spec->ready) continue;
             auto const& data = cue->spec->data;
 
@@ -159,7 +181,8 @@ public:
     }
 };
 
-class $modify(PlayLayer) {    bool init(GJGameLevel* level, bool dontCreateObjects) {
+class $modify(PlayLayer) {
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
         if (!PlayLayer::init(level, dontCreateObjects)) return false;
         SpectrogramNode::attach(this, nullptr, 9);
         return true;
