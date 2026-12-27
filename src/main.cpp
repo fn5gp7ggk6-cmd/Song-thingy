@@ -86,6 +86,9 @@ class SpectrogramNode : public CCNode {
         bool activate = false;   // "Activate Group" on count/collision triggers
         float delay = 0.f;       // spawn delay in seconds
         bool spawned = false;    // only runs when spawned
+        int song = 0;            // song ID (0 = use the preloaded one)
+        int start = 0;           // song start offset in milliseconds
+        bool prep = false;       // only preloads a song
     };
 
     Trigger readTrigger(GameObject* obj) {
@@ -98,12 +101,39 @@ class SpectrogramNode : public CCNode {
             else if (key == "63") t.delay = std::atof(value.c_str());
             else if (key == "432") t.channel = std::atoi(value.c_str());
             else if (key == "56") t.activate = value == "1";
+            else if (key == "392") t.song = std::atoi(value.c_str());
+            else if (key == "408") t.start = std::atoi(value.c_str());
+            else if (key == "399") t.prep = value == "1";
             else if (key == "62") t.spawned = value == "1";
             else if (key == "57") {
                 std::istringstream list(value);
                 std::string group;
                 while (std::getline(list, group, '.')) t.groups.push_back(std::atoi(group.c_str()));
             }
+        }
+        return t;
+    }
+
+    // A "load prep" trigger takes its song and start offset from the
+    // preload trigger on the same channel
+    Trigger resolveSong(GameObject* obj) {
+        Trigger t = readTrigger(obj);
+        Trigger best{};
+        float bestX = 0.f;
+        for (auto other : CCArrayExt<GameObject*>(m_game->m_objects)) {
+            if (other->m_objectID != 1934 || other == obj) continue;
+            Trigger p = readTrigger(other);
+            if (!p.prep || p.channel != t.channel || (t.song && p.song != t.song)) continue;
+            float x = other->getPositionX();
+            // the closest preload before this trigger
+            if (!best.object || (x <= obj->getPositionX() && x >= bestX)) {
+                best = p;
+                bestX = x;
+            }
+        }
+        if (best.object) {
+            if (!t.song) t.song = best.song;
+            if (!t.start) t.start = best.start;
         }
         return t;
     }
@@ -133,8 +163,7 @@ class SpectrogramNode : public CCNode {
                             activate(child, time + std::max(0.f, t.delay), depth + 1);
                     return;
                 }
-                if (auto song = typeinfo_cast<SongTriggerGameObject*>(t.object))
-                    if (song->m_prep) return; // preload only
+                if (t.prep) return; // preload only
                 triggers.push_back({time, static_cast<SFXTriggerGameObject*>(t.object), t.channel});
             };
 
@@ -169,9 +198,10 @@ class SpectrogramNode : public CCNode {
             if (trigger->m_objectID == 1934) {
                 if (trigger->m_volume > 0.f)
                     for (auto& [other, state] : channels) state.playing = false;
+                auto resolved = resolveSong(trigger);
                 channel.song = {
-                    time, trigger->m_start / 1000.f,
-                    loadSong(MusicDownloadManager::sharedState()->pathForSong(trigger->m_soundID))
+                    time, resolved.start / 1000.f,
+                    loadSong(MusicDownloadManager::sharedState()->pathForSong(resolved.song))
                 };
                 channel.playing = true;
                 channel.muted = trigger->m_volume <= 0.f;
@@ -326,21 +356,22 @@ public:
     void onReset() { m_live.clear(); }
 
     void onSong(SongTriggerGameObject* trigger) {
-        if (!isPlaying() || trigger->m_prep || trigger->m_volume <= 0.f) return;
+        if (!isPlaying() || trigger->m_volume <= 0.f) return;
+        auto resolved = resolveSong(trigger);
+        if (resolved.prep) return;
         startLive();
-        // m_start is the trigger's start offset in milliseconds
         float now = timeAt(m_game->m_player1->getPosition());
         m_current = {
-            now, trigger->m_start / 1000.f,
-            loadSong(MusicDownloadManager::sharedState()->pathForSong(trigger->m_soundID))
+            now, resolved.start / 1000.f,
+            loadSong(MusicDownloadManager::sharedState()->pathForSong(resolved.song))
         };
-        m_channel = trigger->m_songChannel;
+        m_channel = resolved.channel;
         changeSong(true);
     }
 
     void onSongEdit(SongTriggerGameObject* trigger) {
         // stops and mutes only matter if they target the song being shown
-        if (!isPlaying() || trigger->m_songChannel != m_channel) return;
+        if (!isPlaying() || readTrigger(trigger).channel != m_channel) return;
         startLive();
         if (trigger->m_stop) changeSong(false);
         else if (trigger->m_changeVolume) changeSong(trigger->m_volume > 0.f);
