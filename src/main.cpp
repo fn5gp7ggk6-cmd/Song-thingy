@@ -31,6 +31,7 @@ class SpectrogramNode : public CCNode {
     std::vector<CCSprite*> m_sprites;
     std::map<std::pair<Spectrogram*, int>, Ref<CCTexture2D>> m_tiles;
     unsigned int m_objectCount = 0;
+    CCLayerColor* m_line = nullptr; // player position
     static constexpr float STEP = 15.f; // level units between timing samples
     std::vector<float> m_table;         // levels only: time at every STEP of x
     std::map<std::string, std::shared_ptr<Spectrogram>> m_cache;
@@ -250,7 +251,18 @@ class SpectrogramNode : public CCNode {
         return texture;
     }
 
+    // Levels and editor playtests only
+    void updateLine() {
+        bool playing = !m_editor || m_editor->m_playbackMode != PlaybackMode::Not;
+        m_line->setVisible(playing && m_game->m_player1 &&
+            Mod::get()->getSettingValue<bool>("player-line"));
+        if (!m_line->isVisible()) return;
+        auto world = m_game->m_objectLayer->convertToWorldSpace(m_game->m_player1->getPosition());
+        m_line->setPositionX(m_game->convertToNodeSpace(world).x - 0.5f);
+    }
+
     void update(float dt) override {
+        updateLine(); // works even with the spectrogram turned off
         auto mod = Mod::get();
         setVisible(mod->getSettingValue<bool>("enabled"));
         if (!isVisible()) return;
@@ -359,8 +371,12 @@ public:
         node->m_editor = editor;
         node->m_back = CCLayerColor::create(ccc4(0, 0, 0, 255));
         node->addChild(node->m_back, -1);
+        node->m_line = CCLayerColor::create(ccc4(0, 255, 0, 255));
+        node->m_line->setContentSize({1.f, CCDirector::get()->getWinSize().height});
+        node->m_line->setVisible(false);
+        game->addChild(node->m_line, z); // separate from the spectrogram's visibility
         node->setID("spectrogram"_spr);
-        game->addChild(node, z);
+        game->addChild(node, z - 1);
         node->scheduleUpdate();
     }
 };
