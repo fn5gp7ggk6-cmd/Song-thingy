@@ -17,7 +17,15 @@ using namespace geode::prelude;
 
 class SpectrogramNode : public CCNode {
     // A song that started at level time `time`, `start` seconds into the file
-    struct Layer { float time; float start; std::shared_ptr<Spectrogram> spec; };
+    struct Layer {
+        float time; float start; std::shared_ptr<Spectrogram> spec;
+        int id = 0;          // song ID
+        int channel = 0;
+        float volume = 1.f;
+        int speed = 0;       // trigger speed, -12 to 12
+        bool hidden = false; // replaced by a newer song: listed, not drawn
+        float rate() const { return std::pow(2.f, speed / 12.f); }
+    };
     // Everything audible from level time `from` on (one layer per song channel)
     struct Cue { float from; std::vector<Layer> layers; };
     struct Channel { Layer song; bool muted = false; bool playing = false; };
@@ -32,6 +40,8 @@ class SpectrogramNode : public CCNode {
     std::map<std::pair<Spectrogram*, int>, Ref<CCTexture2D>> m_tiles;
     unsigned int m_objectCount = 0;
     CCLayerColor* m_line = nullptr; // player position
+    CCLabelBMFont* m_info = nullptr;
+    std::string m_text;
     static constexpr float STEP = 15.f; // level units between timing samples
     std::vector<float> m_table;         // levels only: time at every STEP of x
     std::map<std::string, std::shared_ptr<Spectrogram>> m_cache;
@@ -182,11 +192,17 @@ class SpectrogramNode : public CCNode {
             loadSong(level->m_songID
                 ? MusicDownloadManager::sharedState()->pathForSong(level->m_songID)
                 : level->getAudioFileName())}, false, true};
+        channels[0].song.id = level->m_songID;
 
         auto snapshot = [&](float from) {
             Cue cue{from, {}};
             for (auto const& [id, channel] : channels)
-                if (channel.playing && !channel.muted) cue.layers.push_back(channel.song);
+                if (channel.playing) {
+                    Layer layer = channel.song;
+                    layer.channel = id;
+                    if (channel.muted) layer.volume = 0.f;
+                    cue.layers.push_back(layer);
+                }
             m_cues.push_back(cue);
         };
         snapshot(0.f);
@@ -195,17 +211,31 @@ class SpectrogramNode : public CCNode {
             auto& channel = channels[id];
             if (trigger->m_objectID == 1934) {
                 if (trigger->m_volume > 0.f)
-                    for (auto& [other, state] : channels) state.playing = false;
+                    for (auto& [other, state] : channels) state.song.hidden = true;
                 auto resolved = resolveSong(trigger);
                 channel.song = {
                     time, resolved.start / 1000.f,
                     loadSong(MusicDownloadManager::sharedState()->pathForSong(resolved.song))
                 };
+                channel.song.id = resolved.song;
+                channel.song.volume = trigger->m_volume;
+                channel.song.speed = trigger->m_speed;
                 channel.playing = true;
                 channel.muted = trigger->m_volume <= 0.f;
             }
             else if (trigger->m_stop) channel.playing = false;
-            else if (trigger->m_changeVolume) channel.muted = trigger->m_volume <= 0.f;
+            else if (trigger->m_changeVolume || trigger->m_changeSpeed) {
+                if (trigger->m_changeVolume) {
+                    channel.muted = trigger->m_volume <= 0.f;
+                    channel.song.volume = trigger->m_volume;
+                }
+                if (trigger->m_changeSpeed) {
+                    // carry on from the current position at the new speed
+                    channel.song.start += (time - channel.song.time) * channel.song.rate();
+                    channel.song.time = time;
+                    channel.song.speed = trigger->m_speed;
+                }
+            }
             else continue;
             snapshot(time);
         }
@@ -261,6 +291,26 @@ class SpectrogramNode : public CCNode {
         m_line->setPositionX(m_game->convertToNodeSpace(world).x - 0.5f);
     }
 
+    // Text for every channel playing at level time t
+    void updateInfo(float t, float y) {
+        m_info->setVisible(Mod::get()->getSettingValue<bool>("song-info"));
+        if (!m_info->isVisible()) return;
+        Cue const* cue = &m_cues.front();
+        for (auto const& c : m_cues)
+            if (c.from <= t) cue = &c;
+        std::string text;
+        for (auto const& song : cue->layers) {
+            int ms = (int)((song.start + (t - song.time) * song.rate()) * 1000.f);
+            text += fmt::format("CH{}  ID {}  {} ms  speed {}  vol {:.0f}%\n",
+                song.channel, song.id, ms, song.speed, song.volume * 100.f);
+        }
+        if (text != m_text) {
+            m_text = text;
+            m_info->setString(text.c_str());
+        }
+        m_info->setPosition({4.f, y});
+    }
+
     void update(float dt) override {
         updateLine(); // works even with the spectrogram turned off
         auto mod = Mod::get();
@@ -300,6 +350,11 @@ class SpectrogramNode : public CCNode {
             float levelX = layer->convertToNodeSpace(this->convertToWorldSpace({screenX, bottom})).x;
             return timeAt({levelX, 0.f});
         };
+        // at the player while playing, at the middle of the screen while editing
+        bool playing = !m_editor || playtesting;
+        updateInfo(playing && m_game->m_player1
+            ? timeAt({m_game->m_player1->getPositionX(), 0.f})
+            : levelTime(width / 2.f), bottom + height + 2.f);
 
         size_t used = 0;
         float t1 = levelTime(0.f);
@@ -320,11 +375,13 @@ class SpectrogramNode : public CCNode {
 
                 bool first = true;
                 for (auto const& song : cue->layers) {
+                    if (song.hidden || song.volume <= 0.f) continue;
                     if (!song.spec || !song.spec->ready || song.spec->data.empty()) continue;
+                    double speed = song.rate() * COLS_PER_SEC; // columns per level second
                     double cols = song.spec->data.size() / BANDS;
-                    double start = (song.start + a - song.time) * COLS_PER_SEC;
+                    double start = (song.start + (a - song.time) * song.rate()) * COLS_PER_SEC;
                     double from = std::max(0.0, start);
-                    double to = std::min(cols, start + (b - a) * COLS_PER_SEC);
+                    double to = std::min(cols, start + (b - a) * speed);
 
                     while (to - from > 0.001) {
                         int index = (int)(from / TILE);
@@ -342,8 +399,8 @@ class SpectrogramNode : public CCNode {
                             (float)(from - index * TILE) / scale, 0.f,
                             (float)(end - from) / scale, BANDS / scale
                         });
-                        float left = x0 + (a - t0 + (from - start) / COLS_PER_SEC) * perSecond;
-                        float wide = (end - from) / COLS_PER_SEC * perSecond;
+                        float left = x0 + (a - t0 + (from - start) / speed) * perSecond;
+                        float wide = (end - from) / speed * perSecond;
                         sprite->setPosition({left, bottom});
                         sprite->setScaleX(wide / ((end - from) / scale));
                         sprite->setScaleY(height / (BANDS / scale));
@@ -375,6 +432,10 @@ public:
         node->m_line->setContentSize({1.f, CCDirector::get()->getWinSize().height});
         node->m_line->setVisible(false);
         game->addChild(node->m_line, z); // separate from the spectrogram's visibility
+        node->m_info = CCLabelBMFont::create("", "chatFont.fnt");
+        node->m_info->setAnchorPoint({0.f, 0.f});
+        node->m_info->setScale(0.45f);
+        node->addChild(node->m_info, 1);
         node->setID("spectrogram"_spr);
         game->addChild(node, z - 1);
         node->scheduleUpdate();
