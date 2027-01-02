@@ -6,7 +6,8 @@
   "version": "v1.0.0",
   "developer": "yourname",
   "description": "Song spectrogram lined up with level positions.",
-  "settings": {    "player-line": { "type": "bool", "name": "Show Player Line", "default": true },
+  "settings": {    "song-info": { "type": "bool", "name": "Show Song Info", "default": true },
+    "player-line": { "type": "bool", "name": "Show Player Line", "default": true },
     "enabled": { "type": "bool", "name": "Show Spectrogram", "default": true },
     "height": { "type": "int", "name": "Height", "default": 45, "min": 15, "max": 120, "control": { "slider": true } },
     "opacity": { "type": "int", "name": "Opacity %", "default": 75, "min": 10, "max": 100, "control": { "slider": true } }
