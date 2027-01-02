@@ -4,7 +4,7 @@
 #include <memory>
 #include <vector>
 
-constexpr int BANDS = 128;
+constexpr int BANDS = 512;
 constexpr int COLS_PER_SEC = 200;
 
 struct Spectrogram {
