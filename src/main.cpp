@@ -292,7 +292,7 @@ class SpectrogramNode : public CCNode {
     }
 
     // Text for every channel playing at level time t
-    void updateInfo(float t, float y) {
+    void updateInfo(float t, float y, bool live) {
         m_info->setVisible(Mod::get()->getSettingValue<bool>("song-info"));
         if (!m_info->isVisible()) return;
         Cue const* cue = &m_cues.front();
@@ -301,6 +301,8 @@ class SpectrogramNode : public CCNode {
         std::string text;
         for (auto const& song : cue->layers) {
             int ms = (int)((song.start + (t - song.time) * song.rate()) * 1000.f);
+            // while playing, ask the game where the song really is
+            if (live) ms = (int)FMODAudioEngine::sharedEngine()->getMusicTimeMS(song.channel);
             text += fmt::format("CH{}  ID {}  {} ms  speed {}  vol {:.0f}%\n",
                 song.channel, song.id, ms, song.speed, song.volume * 100.f);
         }
@@ -354,7 +356,7 @@ class SpectrogramNode : public CCNode {
         bool playing = !m_editor || playtesting;
         updateInfo(playing && m_game->m_player1
             ? timeAt({m_game->m_player1->getPositionX(), 0.f})
-            : levelTime(width / 2.f), bottom + height + 2.f);
+            : levelTime(width / 2.f), bottom + height + 2.f, playing);
 
         size_t used = 0;
         float t1 = levelTime(0.f);
